@@ -44,6 +44,7 @@ class RobotCollision:
         urdf: yourdfpy.URDF,
         user_ignore_pairs: tuple[tuple[str, str], ...] = (),
         ignore_immediate_adjacents: bool = True,
+        ignore_k_hop_adjacents: int = 1,
     ):
         """
         Build a differentiable robot collision model from a URDF.
@@ -53,6 +54,10 @@ class RobotCollision:
             user_ignore_pairs: Additional pairs of link names to ignore for self-collision.
             ignore_immediate_adjacents: If True, automatically ignore collisions
                 between adjacent (parent/child) links based on the URDF structure.
+            ignore_k_hop_adjacents: Ignore collisions between links whose shortest-path
+                distance in the URDF kinematic tree is <= k. Use 1 to ignore only
+                immediate adjacents (parent/child). Use 2+ to ignore near-neighbors
+                along a chain (often necessary when collision geometry is conservative).
         """
         # Re-load urdf with collision data if not already loaded.
         filename_handler = urdf._filename_handler  # pylint: disable=protected-access
@@ -73,10 +78,13 @@ class RobotCollision:
         # Gather all collision meshes.
         # The order of cap_list must match link_name_list.
         cap_list = list[Capsule]()
+        link_has_collision = list[bool]()
         for link_name in link_name_list:
+            mesh = RobotCollision._get_trimesh_collision_geometries(urdf, link_name)
+            link_has_collision.append(bool(getattr(mesh, "is_empty", True) is False))
             cap_list.append(
                 Capsule.from_trimesh(
-                    RobotCollision._get_trimesh_collision_geometries(urdf, link_name)
+                    mesh
                 )
             )
 
@@ -90,6 +98,8 @@ class RobotCollision:
             urdf=urdf,
             user_ignore_pairs=user_ignore_pairs,
             ignore_immediate_adjacents=ignore_immediate_adjacents,
+            ignore_k_hop_adjacents=ignore_k_hop_adjacents,
+            link_has_collision=onp.asarray(link_has_collision, dtype=onp.bool_),
         )
 
         logger.info(
@@ -204,6 +214,8 @@ class RobotCollision:
         urdf: yourdfpy.URDF | None,
         user_ignore_pairs: tuple[tuple[str, str], ...],
         ignore_immediate_adjacents: bool,
+        ignore_k_hop_adjacents: int = 1,
+        link_has_collision: onp.ndarray | None = None,
         geom_counts: onp.ndarray | None = None,
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """
@@ -229,16 +241,60 @@ class RobotCollision:
         # Self-collision pairs not needed since loop uses li < lj.
         ignore_set: set[tuple[int, int]] = set()
 
-        if ignore_immediate_adjacents and urdf is not None:
+        # If a link has no collision geometry, exclude it from all self-collision pairs.
+        # Otherwise its default/empty capsule (pose=identity,size=0) can create many false
+        # near-collisions (distance ~ 0) and dominate the objective.
+        if link_has_collision is not None:
+            m = onp.asarray(link_has_collision, dtype=onp.bool_)
+            if m.shape == (num_links,):
+                empty_links = onp.nonzero(~m)[0].tolist()
+                for li in empty_links:
+                    for lj in range(num_links):
+                        if li == lj:
+                            continue
+                        ignore_set.add((min(int(li), int(lj)), max(int(li), int(lj))))
+
+        if urdf is not None and (ignore_immediate_adjacents or (ignore_k_hop_adjacents is not None and ignore_k_hop_adjacents > 1)):
+            # Build undirected link adjacency graph from URDF joints.
+            adj: dict[int, list[int]] = {i: [] for i in range(num_links)}
             for joint in urdf.joint_map.values():
                 parent_name = joint.parent
                 child_name = joint.child
-                if parent_name in link_name_to_idx and child_name in link_name_to_idx:
-                    parent_idx = link_name_to_idx[parent_name]
-                    child_idx = link_name_to_idx[child_name]
-                    ignore_set.add(
-                        (min(parent_idx, child_idx), max(parent_idx, child_idx))
-                    )
+                if parent_name not in link_name_to_idx or child_name not in link_name_to_idx:
+                    continue
+                a = link_name_to_idx[parent_name]
+                b = link_name_to_idx[child_name]
+                if a == b:
+                    continue
+                adj[a].append(b)
+                adj[b].append(a)
+
+            k = int(ignore_k_hop_adjacents) if ignore_k_hop_adjacents is not None else 1
+            k = max(1, k)
+            if ignore_immediate_adjacents:
+                k = max(k, 1)
+
+            # Add all pairs with graph distance <= k.
+            # For num_links ~ O(50) this BFS-per-node is cheap and robust to naming/order.
+            for src in range(num_links):
+                # BFS up to depth k.
+                seen = {src: 0}
+                q = [src]
+                while q:
+                    cur = q.pop(0)
+                    d = seen[cur]
+                    if d >= k:
+                        continue
+                    for nxt in adj.get(cur, []):
+                        if nxt in seen:
+                            continue
+                        seen[nxt] = d + 1
+                        q.append(nxt)
+                for dst, dist in seen.items():
+                    if dst == src:
+                        continue
+                    if dist <= k:
+                        ignore_set.add((min(src, dst), max(src, dst)))
 
         for name1, name2 in user_ignore_pairs:
             if name1 in link_name_to_idx and name2 in link_name_to_idx:

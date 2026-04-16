@@ -1,0 +1,116 @@
+joints:
+  # Order MUST match the SHM joint_state writer payload (20).
+  # Required order: body(4) + head(2) + left(7) + right(7)
+  ros_joint_names:
+    - body_joint1
+    - body_joint2
+    - body_joint3
+    - body_joint4
+    - head_joint1
+    - head_joint2
+    - left_joint1
+    - left_joint2
+    - left_joint3
+    - left_joint4
+    - left_joint5
+    - left_joint6
+    - left_joint7
+    - right_joint1
+    - right_joint2
+    - right_joint3
+    - right_joint4
+    - right_joint5
+    - right_joint6
+    - right_joint7
+
+  body_joint_names:
+    - body_joint1
+    - body_joint2
+    - body_joint3
+    - body_joint4
+
+  left_joint_names:
+    - left_joint1
+    - left_joint2
+    - left_joint3
+    - left_joint4
+    - left_joint5
+    - left_joint6
+    - left_joint7
+
+  right_joint_names:
+    - right_joint1
+    - right_joint2
+    - right_joint3
+    - right_joint4
+    - right_joint5
+    - right_joint6
+    - right_joint7
+
+rates:
+  control_hz: 100.0
+  planner_hz: 25.0
+  viz_hz: 30.0
+  # Output shaping:
+  # - qd_scale scales URDF velocity limits (smaller -> smoother)
+  qd_scale: 1.0
+  # - cmd_lpf_tau_s low-pass filter time constant (0 disables)
+  cmd_lpf_tau_s: 0.0
+
+shm:
+  cmd_enable: true
+  cmd_name: pyroki_joint_cmd
+  state_read_enable: true
+  state_name: pyroki_joint_state
+
+planner:
+  # If false, torso joints can be held by downstream controller.
+  command_body: true
+  closed_loop_start_cfg: false
+
+mpc:
+  horizon: 3
+  # This dt is treated as a default; runtime aligns dt to planner rate.
+  dt: 0.1
+  track_pos_weight: 280.0
+  track_ori_weight: 110.0
+  smooth_weight: 7.0
+  self_margin: 0.02
+  self_weight: 10.0
+  self_cap: 0.05
+  world_margin: 0.05
+  world_weight: 20.0
+  world_cap: 0.05
+  max_iterations: 25
+  use_float32: true
+
+home:
+  # Home presets (joint angles). Only body_joint1..4 + left/right 7DOF arms are set; others unchanged.
+  # arms preset is [left_joint1..7, right_joint1..7] (14)
+  arms:
+    1: [
+      1.457133809892805, -1.0633699963902674, -1.1994065285584414, -0.8074199090303408,
+      -0.6949558811978124, -0.6864381599253574, -0.1295225067208675,
+      -1.457133809892805, -1.0633699963902674,  1.1994065285584414, -0.8074199090303408,
+       0.6949558811978124, -0.6864381599253574,  0.1295225067208675
+    ]
+    2: [
+      2.502, -1.528, -1.562, -1.680, 0.0, -0.787, 0.0,
+      -2.502, -1.528,  1.562, -1.680, 0.0, -0.787, 0.0
+    ]
+    3: [
+      2.502, -1.528, -1.562, -1.680, 0.0, -0.787, 0.0,
+      -2.502, -1.528,  1.562, -1.680, 0.0, -0.787, 0.0
+    ]
+    4: [
+      2.502, -1.528, -1.562, -1.680, 0.0, -0.787, 0.0,
+      -2.502, -1.528,  1.562, -1.680, 0.0, -0.787, 0.0
+    ]
+
+  # body preset is [body_joint1..4] (4)
+  body:
+    1: [-0.899, -1.714, -0.865, 0.0]
+    2: [-1.353, -2.660, -1.307, 0.0]
+    3: [-0.899, -1.714, -0.865, 0.0]
+    4: [-0.899, -1.714, -0.865, 3.14]
+
