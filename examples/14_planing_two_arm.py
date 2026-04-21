@@ -24,6 +24,7 @@ import pyroki as pk
 from pyroki.collision import HalfSpace, RobotCollision, Sphere
 import pyroki_snippets as pks
 import yourdfpy
+import two_arm_viser_gui as _two_arm_viser_gui
 from two_arm_viser_gui import create_two_arm_viser_gui
 
 import os
@@ -172,6 +173,10 @@ def main():
             print(f"[pyroki] JAX platform forced via PYROKI_JAX_PLATFORM={forced!r}")
     except Exception:
         pass
+    try:
+        print(f"[pyroki] using two_arm_viser_gui from: {_two_arm_viser_gui.__file__}")
+    except Exception:
+        pass
     cfg = _load_config()
 
     try:
@@ -182,6 +187,11 @@ def main():
         pass
     if os.environ.get("PYROKI_QUIET", "").strip() != "1":
         print("JAX backend:", jax.default_backend(), "| devices:", [str(d) for d in jax.devices()])
+        try:
+            port = os.environ.get("PYROKI_VISER_PORT", "").strip() or "8080"
+            print(f"[pyroki] viser port (PYROKI_VISER_PORT) = {port}")
+        except Exception:
+            pass
 
     workspace_root = Path(__file__).resolve().parent.parent.parent
     urdf_path = workspace_root / "fa-w2-description" / "urdf" / "fiveages_w2.urdf"
@@ -297,7 +307,45 @@ def main():
             upright_link_name = cand
             break
 
-    q0_full = np.asarray(robot.joint_var_cls.default_factory(), dtype=np.float64)
+    # -------------------------------------------------------------------------
+    # Startup state sync:
+    # - If SHM measured state is enabled, BLOCK until the first frame arrives and
+    #   use it as the initial configuration (no URDF default startup).
+    # -------------------------------------------------------------------------
+    shm_state_reader = None
+    shm_state_name = os.environ.get(
+        "PYROKI_SHM_STATE_NAME",
+        str(_cfg_get(cfg, ("shm", "state_name"), DEFAULT_SHM_STATE_NAME)),
+    )
+    shm_state_want_read = bool(_cfg_get(cfg, ("shm", "state_read_enable"), True)) or (
+        os.environ.get("PYROKI_SHM_STATE_READ", "").strip() == "1"
+    )
+    if shm_state_want_read:
+        print(f"[pyroki] SHM state reader requested: name={shm_state_name!r} (will block until first frame)")
+        next_retry = time.perf_counter()
+        while True:
+            if shm_state_reader is None and time.perf_counter() >= next_retry:
+                next_retry = time.perf_counter() + 0.5
+                try:
+                    shm_state_reader = ShmJointStateReader(name=shm_state_name)
+                except Exception:
+                    shm_state_reader = None
+            if shm_state_reader is not None:
+                out = shm_state_reader.read()
+                if out is not None:
+                    _seq0, _t_ns0, payload = out
+                    q_meas = np.asarray(payload, dtype=np.float64, order="C")
+                    if q_meas.shape[0] >= ros_k.shape[0]:
+                        q0_full = np.asarray(robot.joint_var_cls.default_factory(), dtype=np.float64)
+                        ok = ros_valid & np.isfinite(q_meas[: ros_k.shape[0]])
+                        if bool(np.any(ok)):
+                            q0_full[ros_idx_arr[ok]] = q_meas[ros_k[ok]]
+                            print("[pyroki] got first SHM state frame; initial pose synchronized.")
+                            break
+            time.sleep(0.01)
+    else:
+        q0_full = np.asarray(robot.joint_var_cls.default_factory(), dtype=np.float64)
+
     init_left_pose7 = fk_pose7_cached(robot, q0_full, left_eef_idx_full)
     init_right_pose7 = fk_pose7_cached(robot, q0_full, right_eef_idx_full)
 
@@ -328,31 +376,36 @@ def main():
     except Exception:
         pass
 
-    # SHM cmd writer: lazy-create after first state frame.
+    # SHM cmd writer:
+    # - Do NOT create the SHM segment unless planner is enabled (otherwise the C++ bridge
+    #   will publish stale cmds at 100Hz and it looks like we're "sending" even when idle).
+    # - When planner is disabled, close+unlink by default so the bridge has nothing to read.
     shm_writer = None
     shm_cmd_enable = bool(_cfg_get(cfg, ("shm", "cmd_enable"), True))
     shm_cmd_name = str(_cfg_get(cfg, ("shm", "cmd_name"), DEFAULT_SHM_NAME))
     shm_cmd_name_effective = os.environ.get("PYROKI_SHM_NAME", shm_cmd_name)
+    shm_cmd_unlink_on_stop = os.environ.get("PYROKI_SHM_CMD_UNLINK_ON_STOP", "1").strip() != "0"
     if shm_cmd_enable:
         print(
-            f"[pyroki] SHM cmd requested: name={shm_cmd_name_effective!r} (will create after first joint_state frame)"
+            f"[pyroki] SHM cmd configured: name={shm_cmd_name_effective!r} (will create when planner enabled)"
         )
+        # If a previous run left the SHM segment around, the C++ bridge will keep
+        # publishing stale commands even when planner is disabled. Clean it up on startup.
+        if shm_cmd_unlink_on_stop:
+            try:
+                _tmp = ShmJointCmdWriter(name=str(shm_cmd_name_effective), create=False)
+                _tmp.close()
+                _tmp.unlink()
+                print(f"[pyroki] cleaned stale SHM cmd segment: {str(shm_cmd_name_effective)!r}")
+            except FileNotFoundError:
+                pass
+            except Exception:
+                # Best-effort: don't prevent startup.
+                pass
 
-    # SHM state reader (retry until available).
-    shm_state_reader = None
-    shm_state_name = os.environ.get(
-        "PYROKI_SHM_STATE_NAME",
-        str(_cfg_get(cfg, ("shm", "state_name"), DEFAULT_SHM_STATE_NAME)),
-    )
-    shm_state_want_read = bool(_cfg_get(cfg, ("shm", "state_read_enable"), True)) or (
-        os.environ.get("PYROKI_SHM_STATE_READ", "").strip() == "1"
-    )
+    # SHM state reader is created above (if enabled). Main loop reconnects if needed.
     shm_state_next_retry_t = time.perf_counter()
     shm_state_last_connect_err: str | None = None
-    if shm_state_want_read:
-        print(
-            f"[pyroki] SHM state reader requested: name={shm_state_name!r} (will retry until available)"
-        )
 
     # GUI I/O status state.
     last_meas_t = 0.0
@@ -406,27 +459,17 @@ def main():
             q[full_name_to_idx[n]] = float(b[i])
         return q
 
-    q_home = _home_cfg_from_preset(1, q0_full)
-
-    setattr(gui, "_home_request", False)
-    setattr(gui, "_home_stop_request", False)
-    try:
-        gui.home_go_handle.on_click(lambda _: setattr(gui, "_home_request", True))
-        gui.home_stop_handle.on_click(lambda _: setattr(gui, "_home_stop_request", True))
-    except Exception:
-        pass
+    # Home controls are disabled in the GUI (keep internal state inert).
 
     sol_traj_prev = np.array(robot.joint_var_cls.default_factory()[None].repeat(MAX_HORIZON, axis=0))
     q_cmd_prev = np.asarray(q0_full, dtype=np.float64).copy()
 
     home_active = False
-    home_t0 = 0.0
-    home_T = 2.0
-    home_q_start = q_cmd_prev.copy()
     prev_home_active = False
-    home_last_log_t = 0.0
 
-    rest_cfg_anchor = _home_cfg_from_preset(1, q_cmd_prev)
+    # Nominal posture anchor should start from the measured state (q_state sync),
+    # not from a home preset.
+    rest_cfg_anchor = np.asarray(q_cmd_prev, dtype=np.float64).copy()
 
     def reset_tracking_targets() -> None:
         for attr in ("_last_raw_lp", "_last_raw_lq", "_last_raw_rp", "_last_raw_rq"):
@@ -657,54 +700,23 @@ def main():
         return q_state_local
 
     def _align_on_first_measurement(q_state_local: np.ndarray, q_meas: np.ndarray | None, seen: np.ndarray | None) -> None:
-        nonlocal q_cmd_prev, sol_traj_prev, home_q_start
+        nonlocal q_cmd_prev, sol_traj_prev
         if (q_meas is None) or hasattr(gui, "_ros_state_aligned"):
             return
         setattr(gui, "_ros_state_aligned", True)
         q_cmd_prev = np.asarray(q_state_local, dtype=np.float64).copy()
         sol_traj_prev[:] = q_cmd_prev
-        home_q_start = q_cmd_prev.copy()
         _snap_ik_targets_to_cfg(gui, robot, q_cmd_prev, left_eef_idx_full, right_eef_idx_full)
         reset_tracking_targets()
         seen_n = int(np.sum(seen)) if seen is not None else 0
         print(f"[pyroki] aligned initial state from shm joint_state (matched {seen_n}/{len(ROS_JOINT_NAMES)} joints)")
 
     def _step_home_state_machine() -> tuple[bool, bool]:
-        nonlocal home_active, home_t0, home_T, home_q_start, q_home
-        if bool(getattr(gui, "_home_stop_request", False)):
-            gui._home_stop_request = False
-            home_active = False
-
-        planner_force_off = False
-        if bool(getattr(gui, "_home_request", False)):
-            gui._home_request = False
-            # Simplified behavior: each Go Home cycles to the next preset automatically.
-            try:
-                v = int(gui.home_preset_handle.value)
-                gui.home_preset_handle.value = int((v % 4) + 1)
-            except Exception:
-                pass
-            home_active = True
-            home_t0 = time.time()
-            home_T = float(gui.home_time_s_handle.value) if hasattr(gui, "home_time_s_handle") else 2.0
-            home_T = float(np.clip(home_T, 0.05, 60.0))
-            home_q_start = np.asarray(q_cmd_prev, dtype=np.float64).copy()
-            try:
-                preset = int(gui.home_preset_handle.value)
-            except Exception:
-                preset = 1
-            q_home = _home_cfg_from_preset(preset, q_cmd_prev)
-            try:
-                gui.planner_run_handle.value = False
-            except Exception:
-                pass
-            reset_tracking_targets()
-            planner_force_off = True
-
-        return home_active, planner_force_off
+        return False, False
 
     prev_planner_enabled = False
     prev_manual_mode = False
+    _ui_last_q_state: np.ndarray | None = None
 
     while True:
         now = time.perf_counter()
@@ -739,9 +751,9 @@ def main():
                     # Provide actionable diagnostics (common failure is state_to_shm not running or name mismatch).
                     shm_exists_hint = ""
                     try:
-                        from multiprocessing import shared_memory as _sm  # local import (fast on failure path)
-
-                        _t = _sm.SharedMemory(name=shm_state_name, create=False)
+                        # Use our reader wrapper so Python doesn't accidentally unlink
+                        # the SHM segment via multiprocessing.resource_tracker.
+                        _t = ShmJointStateReader(name=shm_state_name)
                         _t.close()
                         shm_exists_hint = " shm_exists=yes"
                     except FileNotFoundError:
@@ -771,15 +783,8 @@ def main():
         if q_meas is not None:
             q_state = _compose_q_state(q_state_prev, q_meas, seen_mask)
             q_state_prev = np.asarray(q_state, dtype=np.float64).copy()
+            _ui_last_q_state = np.asarray(q_state, dtype=np.float64).copy()
             _align_on_first_measurement(q_state, q_meas, seen_mask)
-            if shm_cmd_enable and (shm_writer is None):
-                try:
-                    shm_writer = ShmJointCmdWriter(name=str(shm_cmd_name_effective), create=True)
-                    last_cmd_sink = "shm"
-                    print(f"[pyroki] SHM cmd enabled: name={str(shm_cmd_name_effective)!r}")
-                except Exception as e:
-                    print(f"[pyroki] SHM cmd unavailable: {e}")
-                    shm_writer = None
 
         has_meas_frame = q_state is not None
         manual_mode = bool(gui.manual_joint_control_handle.value)
@@ -798,38 +803,44 @@ def main():
             except Exception:
                 pass
 
-        home_active, home_forced_planner_off = _step_home_state_machine()
-        if home_forced_planner_off:
-            planner_enabled = False
+        # Create / destroy SHM cmd segment based on planner state.
+        if shm_cmd_enable and planner_just_enabled and (not manual_mode) and (shm_writer is None):
+            try:
+                shm_writer = ShmJointCmdWriter(name=str(shm_cmd_name_effective), create=True)
+                last_cmd_sink = "shm"
+                print(f"[pyroki] SHM cmd enabled: name={str(shm_cmd_name_effective)!r}")
+            except Exception as e:
+                print(f"[pyroki] SHM cmd unavailable: {e}")
+                shm_writer = None
+        if (shm_writer is not None) and (planner_just_disabled or manual_mode):
+            try:
+                # Write one final "disabled" frame so the bridge stops publishing immediately,
+                # even if it already has an mmap of the SHM segment.
+                try:
+                    shm_writer.write(
+                        body=[float(q_cmd_prev[i]) for i in ros_body_indices if int(i) >= 0],
+                        left=[float(q_cmd_prev[i]) for i in ros_left_indices if int(i) >= 0],
+                        right=[float(q_cmd_prev[i]) for i in ros_right_indices if int(i) >= 0],
+                        enabled=False,
+                    )
+                except Exception:
+                    pass
+                shm_writer.close()
+            except Exception:
+                pass
+            if shm_cmd_unlink_on_stop:
+                try:
+                    shm_writer.unlink()
+                except Exception:
+                    pass
+            shm_writer = None
 
-        if home_active:
-            # Smooth "go home": interpolate over home_T seconds.
-            t = float(time.time() - float(home_t0))
-            T = float(max(1e-6, home_T))
-            s = float(np.clip(t / T, 0.0, 1.0))
-            q_display = ((1.0 - s) * np.asarray(home_q_start, dtype=np.float64) + s * np.asarray(q_home, dtype=np.float64)).copy()
-            if s >= 1.0:
-                home_active = False
-            sol_traj_prev[:] = q_display
-            manual_mode = False
-            planner_enabled = False
-            # Optional debug: print body_joint1..4 during go-home.
-            if os.environ.get("PYROKI_HOME_LOG", "").strip() == "1":
-                now_pf = time.perf_counter()
-                if (now_pf - float(home_last_log_t)) > 0.10:
-                    home_last_log_t = now_pf
-                    try:
-                        bnames = ros_body_names[:4]
-                        bidx = [full_name_to_idx[n] for n in bnames]
-                        qd_b = [float(q_display[i]) for i in bidx]
-                        qc_b = [float(q_cmd_prev[i]) for i in bidx]
-                        print(f"[pyroki][home] s={s:.2f} body_target={qd_b} body_cmd={qc_b}")
-                    except Exception:
-                        pass
-
-        if prev_home_active and (not home_active) and has_meas_frame:
+        # Go-home functionality is disabled; keep home inactive.
+        home_active = False
+        home_forced_planner_off = False
+        if prev_home_active and has_meas_frame:
             pass
-        prev_home_active = home_active
+        prev_home_active = False
 
         if has_meas_frame and manual_mode and (not prev_manual_mode):
             try:
@@ -847,7 +858,7 @@ def main():
             q_cmd_prev = np.asarray(q_state, dtype=np.float64).copy()  # type: ignore[arg-type]
             _snap_ik_targets_to_cfg(gui, robot, q_state, left_eef_idx_full, right_eef_idx_full)  # type: ignore[arg-type]
             reset_tracking_targets()
-            rest_cfg_anchor = _home_cfg_from_preset(int(gui.home_preset_handle.value), q_state)  # type: ignore[arg-type]
+            rest_cfg_anchor = np.asarray(q_state, dtype=np.float64).copy()  # type: ignore[arg-type]
             sol_traj_prev[:] = np.asarray(q_cmd_prev, dtype=np.float64)
 
         if planner_enabled and (not manual_mode):
@@ -890,19 +901,30 @@ def main():
                 t0 = time.perf_counter()
                 # Git-version pyroki_snippets does not provide `solve_online_planning_multi`.
                 # Use multi-target IK for tracking, and let the 100Hz rate-limit handle smooth motion.
-                # Make body joints easier to move than arms by lowering their rest penalty.
-                rest_pose = np.asarray(q_start, dtype=np.float32)
-                rest_w = np.ones((int(robot.joints.num_actuated_joints),), dtype=np.float32)
-                body_w = float(os.environ.get("PYROKI_BODY_REST_W", "0.08"))
-                arm_w = float(os.environ.get("PYROKI_ARM_REST_W", "1.0"))
-                head_w = float(os.environ.get("PYROKI_HEAD_REST_W", "0.3"))
+                # Nominal posture (rest) cost:
+                # - Anchor defaults to the synchronized measured pose (rest_cfg_anchor).
+                # - Per-group weights come from the GUI, scaled by nominal_posture_scale.
+                rest_pose = np.asarray(rest_cfg_anchor, dtype=np.float32)
+                rest_w = np.zeros((int(robot.joints.num_actuated_joints),), dtype=np.float32)
+                nominal_scale = float(gui.nominal_posture_scale_handle.value)
+                nominal_arm_w = float(gui.nominal_rest_arm_handle.value)
+                nominal_body4_w = float(gui.nominal_rest_body4_handle.value)
+                nominal_head_w = float(gui.nominal_rest_head_handle.value)
+                nominal_body123_enable = bool(gui.nominal_rest_body123_enable_handle.value)
+                nominal_body123_w = float(gui.nominal_rest_body123_handle.value) if nominal_body123_enable else 0.0
+
                 for jn, jidx in full_name_to_idx.items():
-                    if jn.startswith("body_joint"):
-                        rest_w[int(jidx)] = body_w
-                    elif jn.startswith("left_") or jn.startswith("right_"):
-                        rest_w[int(jidx)] = arm_w
+                    wj = 0.0
+                    if jn.startswith("left_") or jn.startswith("right_"):
+                        wj = nominal_arm_w
                     elif jn.startswith("head_"):
-                        rest_w[int(jidx)] = head_w
+                        wj = nominal_head_w
+                    elif jn == "body_joint4":
+                        wj = nominal_body4_w
+                    elif jn.startswith("body_joint"):
+                        # body_joint1..3
+                        wj = nominal_body123_w
+                    rest_w[int(jidx)] = float(nominal_scale) * float(wj)
                 q_ik = pks.solve_ik_with_multiple_targets(
                     robot=robot,
                     target_link_names=("left_eef", "right_eef"),
@@ -911,6 +933,14 @@ def main():
                     initial_cfg=np.asarray(q_start, dtype=np.float32),
                     rest_pose=rest_pose,
                     rest_weight=rest_w,
+                    robot_coll=robot_coll_full,
+                    world_geoms=world_coll,
+                    self_margin=float(m_self),
+                    self_weight=float(w_self),
+                    self_cap=float(cap_self),
+                    world_margin=float(m_world),
+                    world_weight=float(w_world),
+                    world_cap=float(cap_world),
                     pos_weight=float(w_track_pos),
                     ori_weight=float(w_track_ori),
                 )
@@ -974,13 +1004,14 @@ def main():
         q_cmd_prev = q_cmd_target
 
         # Only send joint_cmd when planner is enabled or during Go Home.
-        should_send_cmd = bool(home_active) or (bool(planner_enabled) and (not bool(manual_mode)))
+        should_send_cmd = bool(planner_enabled) and (not bool(manual_mode))
         if should_send_cmd and (shm_writer is not None):
             try:
                 shm_writer.write(
                     body=[float(q_cmd_prev[i]) for i in ros_body_indices if int(i) >= 0],
                     left=[float(q_cmd_prev[i]) for i in ros_left_indices if int(i) >= 0],
                     right=[float(q_cmd_prev[i]) for i in ros_right_indices if int(i) >= 0],
+                    enabled=True,
                 )
                 last_cmd_t = time.perf_counter()
             except Exception:
@@ -997,6 +1028,21 @@ def main():
                     if (last_meas_seq is not None) and (age_ms < 200.0) and (not bool(last_meas_seq_ok))
                     else f"**State:** {src_text} | (no fresh frame)"
                 )
+                # Always show a few joint values in the same line (robust across viser GUI widget quirks).
+                try:
+                    q_dbg = _ui_last_q_state
+                    if q_dbg is not None:
+                        b1 = float(q_dbg[full_name_to_idx["body_joint1"]])
+                        b2 = float(q_dbg[full_name_to_idx["body_joint2"]])
+                        b3 = float(q_dbg[full_name_to_idx["body_joint3"]])
+                        b4 = float(q_dbg[full_name_to_idx["body_joint4"]])
+                        state_text = state_text + f" | body1-4=({b1:.3f},{b2:.3f},{b3:.3f},{b4:.3f})"
+                    else:
+                        state_text = state_text + " | body1-4=(na)"
+                    import os as _os
+                    state_text = state_text + f" | pid={_os.getpid()}"
+                except Exception:
+                    state_text = state_text + " | body1-4=(err)"
                 if hasattr(gui.io_state_handle, "value"):
                     gui.io_state_handle.value = state_text
                 elif hasattr(gui.io_state_handle, "content"):
