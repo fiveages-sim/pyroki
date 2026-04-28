@@ -63,6 +63,18 @@ shm:
   state_read_enable: true
   state_name: pyroki_joint_state
 
+# Self-collision: if non-empty, IK uses ONLY these link pairs (much faster than full URDF scan).
+collision:
+  self_collision_only_pairs:
+    - [body_link4, left_link3]
+    - [body_link4, left_link4]
+    - [body_link4, left_link5]
+    - [body_link4, left_link7]
+    - [body_link4, right_link3]
+    - [body_link4, right_link4]
+    - [body_link4, right_link5]
+    - [body_link4, right_link7]
+
 planner:
   # If false, torso joints can be held by downstream controller.
   command_body: true

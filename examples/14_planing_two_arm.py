@@ -242,10 +242,21 @@ def main():
     )
     robot = pk.Robot.from_urdf(urdf_base)
 
+    _only_pairs_raw = _cfg_get(cfg, ("collision", "self_collision_only_pairs"), None)
+    only_link_pairs: tuple[tuple[str, str], ...] | None = None
+    if isinstance(_only_pairs_raw, list) and _only_pairs_raw:
+        _parsed: list[tuple[str, str]] = []
+        for row in _only_pairs_raw:
+            if isinstance(row, (list, tuple)) and len(row) == 2:
+                _parsed.append((str(row[0]), str(row[1])))
+        if _parsed:
+            only_link_pairs = tuple(_parsed)
+
     robot_coll_full = RobotCollision.from_urdf(
         urdf_base,
         ignore_immediate_adjacents=True,
         ignore_k_hop_adjacents=1,
+        only_link_pairs=only_link_pairs,
     )
 
     actuated_names = list(robot.joints.actuated_names)

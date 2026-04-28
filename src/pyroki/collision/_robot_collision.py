@@ -40,11 +40,13 @@ class RobotCollision:
     """Maps each geometry to its parent link index (for FK transform lookup)."""
 
     @staticmethod
+
     def from_urdf(
         urdf: yourdfpy.URDF,
         user_ignore_pairs: tuple[tuple[str, str], ...] = (),
         ignore_immediate_adjacents: bool = True,
         ignore_k_hop_adjacents: int = 1,
+        only_link_pairs: tuple[tuple[str, str], ...] | None = None,
     ):
         """
         Build a differentiable robot collision model from a URDF.
@@ -58,6 +60,10 @@ class RobotCollision:
                 distance in the URDF kinematic tree is <= k. Use 1 to ignore only
                 immediate adjacents (parent/child). Use 2+ to ignore near-neighbors
                 along a chain (often necessary when collision geometry is conservative).
+            only_link_pairs: If non-empty, self-collision checking uses **only** these
+                link pairs (plus all geometry pairs between those two links in sphere mode).
+                When set, `user_ignore_pairs` / k-hop ignore logic is skipped for pair
+                generation (you explicitly choose the pairs).
         """
         # Re-load urdf with collision data if not already loaded.
         filename_handler = urdf._filename_handler  # pylint: disable=protected-access
@@ -100,11 +106,17 @@ class RobotCollision:
             ignore_immediate_adjacents=ignore_immediate_adjacents,
             ignore_k_hop_adjacents=ignore_k_hop_adjacents,
             link_has_collision=onp.asarray(link_has_collision, dtype=onp.bool_),
+            only_link_pairs=only_link_pairs,
         )
 
         logger.info(
             f"Created RobotCollision with {link_info.num_links} links and "
             f"{len(active_idx_i)} active self-collision pairs."
+            + (
+                f" (only_link_pairs={len(only_link_pairs)})"
+                if only_link_pairs
+                else ""
+            )
         )
 
         return RobotCollision(
@@ -122,6 +134,7 @@ class RobotCollision:
         urdf: yourdfpy.URDF,
         user_ignore_pairs: tuple[tuple[str, str], ...] = (),
         ignore_immediate_adjacents: bool = True,
+        only_link_pairs: tuple[tuple[str, str], ...] | None = None,
     ) -> "RobotCollision":
         """
         Build a RobotCollision model from sphere decomposition data.
@@ -134,6 +147,7 @@ class RobotCollision:
             user_ignore_pairs: Additional pairs of link names to ignore for self-collision.
             ignore_immediate_adjacents: If True, automatically ignore collisions
                 between adjacent (parent/child) links based on the URDF structure.
+            only_link_pairs: If non-empty, only these link pairs contribute self-collision.
 
         Returns:
             RobotCollision configured for sphere-based collision checking.
@@ -176,6 +190,7 @@ class RobotCollision:
                 all_radii.append(float(radius))
                 sphere_link_indices.append(link_idx)
 
+
         num_geoms = len(all_centers)
         assert num_geoms > 0, "No spheres found in the provided decomposition."
 
@@ -192,6 +207,7 @@ class RobotCollision:
             user_ignore_pairs=user_ignore_pairs,
             ignore_immediate_adjacents=ignore_immediate_adjacents,
             geom_counts=onp.array(geom_counts, dtype=onp.int32),
+            only_link_pairs=only_link_pairs,
         )
 
         logger.info(
@@ -217,6 +233,7 @@ class RobotCollision:
         ignore_k_hop_adjacents: int = 1,
         link_has_collision: onp.ndarray | None = None,
         geom_counts: onp.ndarray | None = None,
+        only_link_pairs: tuple[tuple[str, str], ...] | None = None,
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """
         Compute collision pair indices for self-collision checking.
@@ -230,12 +247,64 @@ class RobotCollision:
             user_ignore_pairs: Pairs of link names to explicitly ignore.
             ignore_immediate_adjacents: Whether to ignore parent-child pairs from URDF.
             geom_counts: Array of geometry counts per link. If None, returns link indices.
+            only_link_pairs: If non-empty, only these link pairs are active (no broad scan).
 
         Returns:
             Tuple of (active_i, active_j) index arrays.
         """
         num_links = len(link_names)
         link_name_to_idx = {name: i for i, name in enumerate(link_names)}
+
+        # Treat capsule mode as 1 geometry per link.
+        if geom_counts is None:
+            geom_counts = onp.ones(num_links, dtype=onp.int32)
+
+        geom_offsets = onp.zeros(num_links + 1, dtype=onp.int32)
+        geom_offsets[1:] = onp.cumsum(geom_counts)
+
+        # --- Explicit pair list only (fast path) ---------------------------------
+        if only_link_pairs is not None and len(only_link_pairs) > 0:
+            idx_i: list[int] = []
+            idx_j: list[int] = []
+            seen: set[tuple[int, int]] = set()
+            for name1, name2 in only_link_pairs:
+                if name1 not in link_name_to_idx or name2 not in link_name_to_idx:
+                    logger.warning(
+                        f"only_link_pairs: skipping unknown link pair ({name1!r}, {name2!r})"
+                    )
+                    continue
+                a = int(link_name_to_idx[name1])
+                b = int(link_name_to_idx[name2])
+                li, lj = (a, b) if a < b else (b, a)
+                if li == lj:
+                    continue
+                if (li, lj) in seen:
+                    continue
+                seen.add((li, lj))
+                if link_has_collision is not None:
+                    m = onp.asarray(link_has_collision, dtype=onp.bool_)
+                    if m.shape == (num_links,) and (
+                        not bool(m[li]) or not bool(m[lj])
+                    ):
+                        logger.warning(
+                            f"only_link_pairs: skipping pair with missing collision geometry "
+                            f"({link_names[li]!r}, {link_names[lj]!r})"
+                        )
+                        continue
+                for gi in range(int(geom_counts[li])):
+                    for gj in range(int(geom_counts[lj])):
+                        idx_i.append(int(geom_offsets[li] + gi))
+                        idx_j.append(int(geom_offsets[lj] + gj))
+            if not idx_i:
+                raise ValueError(
+                    "only_link_pairs produced zero active pairs. Check link names and "
+                    "collision geometry availability."
+                )
+            logger.info(
+                f"RobotCollision: only_link_pairs mode with {len(idx_i)} geometry pairs "
+                f"from {len(seen)} link pairs."
+            )
+            return (tuple(idx_i), tuple(idx_j))
 
         # Build ignore set with normalized pairs (smaller index first).
         # Self-collision pairs not needed since loop uses li < lj.
@@ -302,20 +371,15 @@ class RobotCollision:
                 idx2 = link_name_to_idx[name2]
                 ignore_set.add((min(idx1, idx2), max(idx1, idx2)))
 
-        # Treat capsule mode as 1 geometry per link.
-        if geom_counts is None:
-            geom_counts = onp.ones(num_links, dtype=onp.int32)
-
-        geom_offsets = onp.zeros(num_links + 1, dtype=onp.int32)
-        geom_offsets[1:] = onp.cumsum(geom_counts)
-
-        idx_i: list[int] = []
-        idx_j: list[int] = []
+        idx_i = []
+        idx_j = []
 
         for li in range(num_links):
-            for lj in range(li + 1, num_links):
+            for lj in range(li + 1, num_lin
+ks):
                 if (li, lj) in ignore_set:
                     continue
+
                 for gi in range(geom_counts[li]):
                     for gj in range(geom_counts[lj]):
                         idx_i.append(int(geom_offsets[li] + gi))
@@ -467,6 +531,7 @@ class RobotCollision:
 
     def get_swept_capsules(
         self,
+
         robot: Robot,
         cfg_prev: Float[Array, "*batch actuated_count"],
         cfg_next: Float[Array, "*batch actuated_count"],
