@@ -49,13 +49,33 @@ joints:
 
 rates:
   control_hz: 100.0
-  planner_hz: 25.0
-  viz_hz: 30.0
-  # Output shaping:
-  # - qd_scale scales URDF velocity limits (smaller -> smoother)
+  # Match planner_hz → planner-direct (knot[0] on solve, no horizon interp). ROS2 rate = ros2_bridge.hz.
+  cmd_hz: 100.0
+  cmd_direct_with_planner: auto
+  planner_hz: 10.0
+  # Viser redraws; lower → less UI load when Debug overlays are on.
+  viz_hz: 100.0
+  # When "Show receding cost RMS" is on: full cost+clearance eval is expensive (JAX + collision
+  # over the whole horizon). 1 = every planner solve; 5–8 reduces Viser/UI stutter.
+  # Override: PYROKI_COST_DEBUG_EVERY_N=8
+  cost_debug_every_n: 8
+  # Policy playback along the active horizon (Viser "Playback speed" slider overrides at runtime).
+  # 1.0 = normal; 0.5 ≈ half speed; 2.0 ≈ 2× along the solved trajectory.
+  playback_speed: 1.0
+  # Output shaping: speed vs smoothness (raise qd_scale / lower tau -> faster; opposite if burrs return).
+  # - qd_scale scales URDF velocity limits (1.0 = full URDF; ~0.3 is a common real-robot compromise)
   qd_scale: 1.0
-  # - cmd_lpf_tau_s low-pass filter time constant (0 disables)
-  cmd_lpf_tau_s: 0.0
+  qd_scale_replan: 1.0
+  # - cmd_lpf_tau_s low-pass on SHM cmd (0 disables; 0.06–0.10 typical)
+  cmd_lpf_tau_s: 0
+  cmd_lpf_tau_replan_s: 0.16
+  waist_qd_scale: 1.0
+  # Arm joints (left/right_*): extra rate limit vs torso; reduces 10Hz knot jitter on cmd.
+  arm_qd_scale: 0.38
+
+# ./run_pyroki_cpp.sh reads ros2_bridge.hz (C++ steady timer → controller).
+ros2_bridge:
+  hz: 100.0
 
 shm:
   cmd_enable: true
@@ -63,37 +83,134 @@ shm:
   state_read_enable: true
   state_name: pyroki_joint_state
 
-# Self-collision: if non-empty, IK uses ONLY these link pairs (much faster than full URDF scan).
+# Self-collision: if `self_collision_only_pairs` is non-empty, **only** those link pairs are
+# checked (IK + receding LSQ share the same RobotCollision). Empty list → full URDF pair scan.
 collision:
+  # If non-empty, only links whose names match these fnmatch patterns participate in
+  # **environment** distance (Viser plane/sphere, point cloud, ESDF). Self-collision pairs
+  # are controlled separately by `self_collision_only_pairs` below.
+  #
+  # Intended set: **4 torso links** (`body_link1`–`4`) + trunk anchor `body_base` + fixed
+  # **`arm_base`** (between torso and arms) + **full left/right arms** (`left_*` / `right_*`
+  # → base_link, link1–7, tcp, eef in this URDF). Excludes e.g. `body_camera`, wheels, head.
+  world_query_link_patterns:
+    - "body_base"
+    - "body_link[1-4]"
+    - "arm_base"
+    - "left_*"
+    - "right_*"
   self_collision_only_pairs:
-    - [body_link4, left_link3]
-    - [body_link4, left_link4]
-    - [body_link4, left_link5]
-    - [body_link4, left_link7]
-    - [body_link4, right_link3]
-    - [body_link4, right_link4]
-    - [body_link4, right_link5]
-    - [body_link4, right_link7]
+    - ["body_link4", "left_link3"]
+    - ["body_link4", "left_link4"]
+    - ["body_link4", "left_link5"]
+    - ["body_link4", "left_link7"]
+    - ["body_link4", "right_link3"]
+    - ["body_link4", "right_link4"]
+    - ["body_link4", "right_link5"]
+    - ["body_link4", "right_link7"]
+  # When cost debug runs: list active self-collision pairs at MPC q[0] (geom pair → link names,
+  # signed distance m, soft LSQ residual). cost_only = only rows with non-zero soft residual.
+  debug_self_collision_pairs: false
+  debug_self_collision_pairs_top_k: 30
+  debug_self_collision_pairs_cost_only: false
+  # When **Show collision model (fitted spheres)** is on in Viser: which ``RobotCollision`` to draw.
+  # ``Full model`` = all fitted spheres; ``Env subset`` = ``world_query_link_patterns`` links only.
+  viser_pyroki_capsules: "Full model"
+  # cuRobo ``build_robot_model`` output (``fiveages_w2.yml``). Takes precedence over sphere_decomposition_path.
+  # Relative to this file's directory unless absolute.
+  curobo_robot_config_path: /home/fiveages/libraries/fiveages_w2.yml
+  # Optional fallback: pyroki JSON or cuRobo YAML (same sphere format as curobo_robot_config_path).
+  # JSON shape: ``{ "link_name": { "centers": [[x,y,z], ...], "radii": [r, ...] }, ... }`` (link-local).
+  sphere_decomposition_path: null
+
+debug:
+  # Viser: joint state (SHM) vs cmd over time.
+  joint_timeseries: true
+  joint_history_s: 30.0
+  # uPlot width/height in the GUI panel (smaller aspect → taller chart).
+  plot_uplot_aspect: 1.0
+  # Matplotlib fallback image scale when uPlot is unavailable.
+  plot_matplotlib_figscale: 1.55
+  plot_joint_names:
+    - left_joint4
 
 planner:
   # If false, torso joints can be held by downstream controller.
   command_body: true
-  closed_loop_start_cfg: false
+  # Online planning: pin receding q[0] to measured state each solve.
+  closed_loop_start_cfg: true
+  # Rollout-chained warm-start: q_start from active-policy rollout between sync ticks.
+  # Off by default — enable only after baseline tracking is smooth.
+  rollout_warmstart_enable: false
+  # false: q_start = rollout (open-loop). true: always q_start = measured (stable).
+  rollout_warmstart_pin_measured: false
+  # 1st-order lag: tau*qdot+q=q_cmd — cmd tracks policy (main path) + optional warm-start pred.
+  servo_cmd_track_enable: true
+  servo_tau_s: 0.2
+  # If ||q_rollout - q_meas|| exceeds this (rad), fall back to measured (prevents solver blow-up).
+  rollout_warmstart_max_dq: 0.18
+  # Optional blend toward measured when using rollout q_start (0=off).
+  rollout_warmstart_q_meas_blend: 0.0
+  # Every N planner solves, force q_start = measured q_state.
+  rollout_warmstart_sync_every_n: 10
+  # JAX solve in background; keep true so Viser/main loop stay responsive.
+  async_planner: true
+  # When the solver misses a tick, keep publishing the last horizon (advance knots by
+  # elapsed planner_dt) instead of disabling SHM / stopping the ROS2 bridge.
+  hold_last_cmd_on_stale: true
+  # Log WARNING when Viser Elapsed (ms) > 1000/planner_hz (missed real-time budget).
+  warn_on_over_budget: true
+  # EMA on IK joint output each planner tick (0=off, 1=no smoothing). Reduces jitter
+  # when obstacles move or soft costs compete with tracking.
+  ik_output_smooth_beta: 0.42
+  # Optional smoothing layers (set to 0 to disable):
+  # - receding_traj_smooth_beta: blend new horizon with previous solve
+  # - receding_playback_smooth_beta: EMA on 100Hz rollout playback
+  # - replan_blend_s: ramp at horizon handoff
+  # - policy_cmd_smooth_beta: EMA on joints written to SHM (planner-direct)
+  receding_traj_smooth_beta: 0.0
+  receding_playback_smooth_beta: 0.0
+  replan_blend_s: 0.0
+  policy_playback_cubic: false
+  policy_cmd_smooth_beta: 0.0
 
 mpc:
-  horizon: 3
+  # ik — one posture / tick (GUI weights + rest; pointcloud + ESDF).
+  # receding_lsq — rolling horizon (dual EE): solve_online_planning_multi_targets each tick;
+  #   point-cloud / ESDF / self / world on each horizon q_t; playback blends between knots.
+  #
+  # Receding LSQ reads: self_*, world_*, smooth_weight, receding_* below, and **Track pos/ori**
+  # from the Viser sliders each tick (same as IK). (Older code used fixed world 20 / self 10
+  # inside the solver only — now these YAML + GUI values match the receding problem.)
+  solver: receding_lsq
+  # Short horizon keeps solves within 10Hz budget; 5 = min for acceleration cost (timesteps>=5).
+  horizon: 5
   # This dt is treated as a default; runtime aligns dt to planner rate.
   dt: 0.1
-  track_pos_weight: 280.0
-  track_ori_weight: 110.0
-  smooth_weight: 7.0
+  # Tracking vs collision (soft LS): keep collision weights clearly above track_* for
+  # avoidance-first behaviour, but avoid extreme ratios that can destabilize float32 IK.
+  track_pos_weight: 200.0
+  track_ori_weight: 85.0
+  smooth_weight: 6.5
+  # Five-point joint acceleration cost (needs horizon>=4 / timesteps>=5).
+  acceleration_weight: 0.05
   self_margin: 0.02
-  self_weight: 10.0
-  self_cap: 0.05
-  world_margin: 0.05
-  world_weight: 20.0
-  world_cap: 0.05
-  max_iterations: 25
+  self_weight: 32.0
+  self_cap: 0.10
+  # Soft world collision activates ~this far before contact (m); 0.10 ≈ 10 cm early avoidance.
+  world_margin: 0.10
+  world_weight: 240.0
+  world_cap: 0.12
+  # Receding-only: joint↔internal SE3 consistency, and pin of q0 to warm-start start_cfg.
+  receding_joint_pose_match_weight: 100.0
+  receding_start_pin_weight: 100.0
+  # jaxls nonlinear least-squares steps per IK solve (lower → faster wall-clock).
+  # Override at runtime: PYROKI_MPC_MAX_ITER=35
+  max_iterations: 10
+  # If false: disable jaxls early exit on cost/gradient tolerances so each receding
+  # solve uses the full max_iterations budget (often better when soft collisions stay hot).
+  # PYROKI_MPC_LSQ_EARLY=0 forces false for one run.
+  lsq_early_termination: true
   use_float32: true
 
 home:
@@ -125,4 +242,75 @@ home:
     2: [-1.353, -2.660, -1.307, 0.0]
     3: [-0.899, -1.714, -0.865, 0.0]
     4: [-0.899, -1.714, -0.865, 3.14]
+
+# ---------------------------------------------------------------------------
+# Dynamic point-cloud obstacle avoidance
+# ---------------------------------------------------------------------------
+# Set enable: true to activate.  When sim_scenario is non-empty the planner
+# will automatically inject synthetic obstacles from a background thread —
+# no depth camera or ZMQ publisher required.
+#
+# Scenarios:
+#   moving_sphere    — blob orbiting the workspace (simulates a moving person)
+#   oscillating_wall — flat wall sweeping back and forth
+#   random_clusters  — random blobs that blink on/off every ~2 s
+#   static_box       — fixed box for one-time visual/regression check
+#   nav_gate         — vertical cylinder shell in +X; drag EE targets past it
+#                      (e.g. left (0.55,+0.22,0.52), right (0.55,-0.22,0.52))
+#                      to exercise whole-body detour under pc avoidance.
+#
+pointcloud:
+  enable: false
+  mode: spheres  # spheres | esdf_evoxels
+
+  # ---- Simulation source (no real camera needed) ----
+  # For active avoidance + “go around”, try: sim_scenario: nav_gate
+  sim_scenario: nav_gate   # see scenario list above
+  sim_hz: 10.0                  # how often to regenerate the fake cloud (Hz)
+
+  # ---- Real sensor source (leave zmq_address empty when using sim_scenario) ----
+  # Depth camera (ROS 2): publish PointCloud2 in the *planner world frame*, then run
+  #   python3 two_arm_pointcloud_ros_zmq_bridge.py --ros-topic <your_topic> --zmq tcp://127.0.0.1:5556
+  # with sim_scenario: "" and zmq_address matching --zmq. See that script's docstring.
+  zmq_address: ""               # e.g. "tcp://localhost:5556"
+
+  # ---- Obstacle geometry ----
+  # max_obstacles: fixed JAX pool size; after voxel downsample, extras are truncated.
+  # With voxel_size=0.01 (1 cm), dense clouds need a larger pool or obstacles are dropped.
+  max_obstacles: 1024
+  obstacle_radius: 0.005        # collision sphere radius (m); 0.5 cm — used by planner + distance queries
+  # Voxel downsample: one point per cell of this edge length (m). 0.01 = 1 cm cells.
+  voxel_size: 0.01
+  max_range: 3.0                # discard points farther than this (m)
+  # Viser only: scales obstacle point markers on /pc_obstacles (not collision geometry).
+  viser_pc_point_scale: 0.40
+
+  # ---- Collision cost weights ----
+  pc_weight: 200.0
+  # Point-cloud soft collision: start repelling ~10 cm before nominal surface (plus obstacle_radius).
+  pc_margin: 0.001
+  pc_cap: 0.12
+
+  # ---- ESDF (evoxels) mode settings ----
+  # When mode is esdf_evoxels, we build a voxel ESDF grid from the pointcloud
+  # and use `pyroki.esdf.esdf_collision_cost` instead of per-point spheres.
+  esdf_voxel_size: 0.06
+  esdf_bounds: [[-1.0, 1.0], [-1.0, 1.0], [0.0, 1.5]]
+  esdf_weight: 240.0
+  esdf_margin: 0.10
+  # Full ESDF grid rebuild rate (point cloud may arrive faster, e.g. sim_hz).
+  esdf_recompute_hz: 10.0
+
+  # ---- ROS 2 / RViz2 (optional; needs ``source /opt/ros/<distro>/setup.bash``) ----
+  # Publishes the same downsampled obstacle centers as planning (``PointCloudObstacleField``).
+  # Only when ``mode: spheres``. Topic is created at startup (not after first viz tick).
+  # ``ros2 topic list`` while 14_planing_two_arm.py is running; same ROS_DOMAIN_ID as this process.
+  # Disable: set to "" or unset env PYROKI_RVIZ2_TOPIC.
+  rviz2_topic: "/pyroki/pc_obstacles"
+  # Obstacle xyz match planning world frame. MUST equal a frame on /tf (often ``world`` in sim;
+  # use ``odom`` / ``map`` / ``base_link`` only if your TF tree actually publishes them).
+  rviz2_frame_id: "world"
+  # Obstacle cloud color in RViz (uint8 RGB per point). Green example: [0, 255, 80].
+  # Override once: export PYROKI_RVIZ2_RGB=0,255,80
+  rviz2_rgb: [255, 220, 0]
 

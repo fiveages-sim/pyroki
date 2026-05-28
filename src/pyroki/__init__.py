@@ -1,5 +1,6 @@
 from . import costs as costs
 from . import collision as collision
+from . import esdf as esdf
 from . import viewer as viewer
 from ._robot import Robot as Robot
 

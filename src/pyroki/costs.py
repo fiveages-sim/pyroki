@@ -29,6 +29,8 @@ from ._residuals._pose_residual_analytic_jac import (
 from ._residuals._pose_residual_numerical_jac import (
     pose_cost_numerical_jac as pose_cost_numerical_jac,
 )
+from .esdf import esdf_collision_cost as esdf_collision_cost
+from .esdf import esdf_collision_residual as esdf_collision_residual
 
 # Pose costs
 pose_cost = Cost.factory(pose_residual)
